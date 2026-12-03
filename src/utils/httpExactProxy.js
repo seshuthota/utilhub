@@ -1,12 +1,12 @@
 /**
  * Exact-header HTTP proxy core (shared by Next.js route + local standalone proxy).
- * Sends only client-supplied headers via node:http/https (no fetch/undici defaults).
+ * Sends only client-supplied headers over raw TCP/TLS sockets (no http module, fetch or undici,
+ * which hosting runtimes patch to inject headers).
  */
-import http from "node:http";
-import https from "node:https";
 import { randomBytes } from "node:crypto";
 import dns from "node:dns";
 import net from "node:net";
+import tls from "node:tls";
 
 const DEFAULT_TIMEOUT_MS = 30000;
 const MAX_TIMEOUT_MS = 120000;
@@ -227,6 +227,121 @@ function buildUpstreamBody(bodyMode, body, formFields, headers) {
     return { body: undefined, headers: nextHeaders };
 }
 
+const HEADER_NAME_RE = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
+
+/** Incremental HTTP/1.1 response parser (Content-Length, chunked, or close-delimited bodies). */
+function createResponseParser(method) {
+    let buf = Buffer.alloc(0);
+    let head = null;
+    let mode = null; // "length" | "chunked" | "close" | "none"
+    let remaining = 0;
+    const bodyChunks = [];
+    let chunkState = "size"; // "size" | "data" | "trailers"
+    let done = false;
+
+    function parseHead(text) {
+        const lines = text.split("\r\n");
+        const m = lines[0].match(/^HTTP\/\d(?:\.\d)?\s+(\d{3})(?:\s+(.*))?$/);
+        if (!m) throw new Error(`Malformed response status line: ${lines[0].slice(0, 100)}`);
+        const headers = {};
+        for (const line of lines.slice(1)) {
+            const idx = line.indexOf(":");
+            if (idx <= 0) continue;
+            const key = line.slice(0, idx).trim().toLowerCase();
+            const value = line.slice(idx + 1).trim();
+            headers[key] = key in headers ? `${headers[key]}, ${value}` : value;
+        }
+        return { status: Number(m[1]), statusText: m[2] || "", headers };
+    }
+
+    function step() {
+        while (!done) {
+            if (!head) {
+                const end = buf.indexOf("\r\n\r\n");
+                if (end === -1) return;
+                const parsed = parseHead(buf.subarray(0, end).toString("latin1"));
+                buf = buf.subarray(end + 4);
+                if (parsed.status >= 100 && parsed.status < 200) continue; // skip 100 Continue etc.
+                head = parsed;
+                const te = (head.headers["transfer-encoding"] || "").toLowerCase();
+                const cl = head.headers["content-length"];
+                if (method === "HEAD" || head.status === 204 || head.status === 304) mode = "none";
+                else if (te.includes("chunked")) mode = "chunked";
+                else if (cl !== undefined && /^\d+$/.test(cl.split(",")[0].trim())) {
+                    mode = "length";
+                    remaining = Number(cl.split(",")[0].trim());
+                } else mode = "close";
+                if (mode === "none" || (mode === "length" && remaining === 0)) done = true;
+                continue;
+            }
+            if (mode === "length") {
+                const take = buf.subarray(0, remaining);
+                bodyChunks.push(take);
+                remaining -= take.length;
+                buf = buf.subarray(take.length);
+                if (remaining === 0) done = true;
+                return;
+            }
+            if (mode === "close") {
+                if (buf.length) bodyChunks.push(buf);
+                buf = Buffer.alloc(0);
+                return;
+            }
+            // chunked
+            if (chunkState === "size") {
+                const end = buf.indexOf("\r\n");
+                if (end === -1) return;
+                const size = parseInt(buf.subarray(0, end).toString("latin1").split(";")[0].trim(), 16);
+                if (!Number.isFinite(size)) throw new Error("Malformed chunked response");
+                buf = buf.subarray(end + 2);
+                if (size === 0) chunkState = "trailers";
+                else { remaining = size; chunkState = "data"; }
+            } else if (chunkState === "data") {
+                if (buf.length < remaining + 2) {
+                    if (buf.length > remaining) return; // wait for the CRLF
+                    bodyChunks.push(buf);
+                    remaining -= buf.length;
+                    buf = Buffer.alloc(0);
+                    return;
+                }
+                bodyChunks.push(buf.subarray(0, remaining));
+                buf = buf.subarray(remaining + 2);
+                remaining = 0;
+                chunkState = "size";
+            } else {
+                // trailers end with an empty line
+                if (buf.subarray(0, 2).toString("latin1") === "\r\n") { done = true; return; }
+                const end = buf.indexOf("\r\n\r\n");
+                if (end === -1) return;
+                done = true;
+            }
+        }
+    }
+
+    return {
+        push(chunk) {
+            buf = buf.length ? Buffer.concat([buf, chunk]) : chunk;
+            step();
+            return done;
+        },
+        /** Called on socket end: close-delimited bodies are complete; anything else is truncated. */
+        finish() {
+            if (done) return true;
+            if (head && mode === "close") { done = true; return true; }
+            return false;
+        },
+        result() {
+            return { ...head, body: Buffer.concat(bodyChunks) };
+        },
+    };
+}
+
+/**
+ * Sends the request over a raw TCP/TLS socket instead of node:http/https.
+ * Hosting runtimes (Vercel) patch the http modules and inject headers such as
+ * x-vercel-id / x-invocation-id into outbound requests; writing the HTTP/1.1
+ * message ourselves guarantees the upstream sees only the headers we list.
+ */
 function exactHeaderRequest(
     parsedUrl,
     { method, headers, body, timeoutMs, blockPrivateNetworks, maxResponseBytes, signal },
@@ -237,75 +352,102 @@ function exactHeaderRequest(
             return;
         }
         const isHttps = parsedUrl.protocol === "https:";
-        const lib = isHttps ? https : http;
+        const hostname = parsedUrl.hostname.replace(/^\[|\]$/g, "");
+        const port = Number(parsedUrl.port) || (isHttps ? 443 : 80);
         const requestHeaders = { ...(headers || {}) };
-
-        if (body && !hasHeader(requestHeaders, "content-length")) {
-            const len = Buffer.isBuffer(body) ? body.length : Buffer.byteLength(String(body));
-            setHeader(requestHeaders, "Content-Length", String(len));
-        }
 
         removeHeader(requestHeaders, "transfer-encoding");
         removeHeader(requestHeaders, "connection");
         removeHeader(requestHeaders, "keep-alive");
         removeHeader(requestHeaders, "proxy-connection");
+        removeHeader(requestHeaders, "content-length");
+        if (body) setHeader(requestHeaders, "Content-Length", String(body.length));
 
-        const req = lib.request(
-            {
-                protocol: parsedUrl.protocol,
-                hostname: parsedUrl.hostname,
-                port: parsedUrl.port || (isHttps ? 443 : 80),
-                path: `${parsedUrl.pathname}${parsedUrl.search}`,
-                method,
-                headers: requestHeaders,
-                agent: false,
-                ...(blockPrivateNetworks ? { lookup: publicOnlyLookup } : {}),
-            },
-            (res) => {
-                const chunks = [];
-                let received = 0;
-                res.on("data", (chunk) => {
-                    received += chunk.length;
-                    if (received > maxResponseBytes) {
-                        req.destroy(
-                            Object.assign(
-                                new Error(`Response exceeds the ${(maxResponseBytes / 1024 / 1024).toFixed(1)} MB proxy limit`),
-                                { name: "ResponseTooLargeError" },
-                            ),
-                        );
-                        return;
-                    }
-                    chunks.push(chunk);
-                });
-                res.on("end", () => {
-                    resolve({
-                        status: res.statusCode || 0,
-                        statusText: res.statusMessage || "",
-                        headers: res.headers,
-                        body: Buffer.concat(chunks),
-                    });
-                });
-            },
+        // Host is mandatory in HTTP/1.1; keep a user-supplied one, otherwise put it first.
+        const hostEntry = Object.entries(requestHeaders).find(([k]) => k.toLowerCase() === "host");
+        const ordered = hostEntry
+            ? Object.entries(requestHeaders)
+            : [["Host", parsedUrl.host], ...Object.entries(requestHeaders)];
+
+        let head = `${method} ${parsedUrl.pathname || "/"}${parsedUrl.search} HTTP/1.1\r\n`;
+        for (const [key, value] of ordered) {
+            const v = String(value);
+            if (!HEADER_NAME_RE.test(key) || /[\r\n\0]/.test(v)) {
+                reject(new Error(`Invalid header: ${key}`));
+                return;
+            }
+            head += `${key}: ${v}\r\n`;
+        }
+        head += "\r\n";
+
+        const connectOptions = {
+            host: hostname,
+            port,
+            ...(blockPrivateNetworks ? { lookup: publicOnlyLookup } : {}),
+        };
+        const socket = isHttps
+            ? tls.connect({
+                  ...connectOptions,
+                  servername: net.isIP(hostname) ? undefined : hostname,
+                  ALPNProtocols: ["http/1.1"],
+              })
+            : net.connect(connectOptions);
+
+        const parser = createResponseParser(method);
+        let received = 0;
+        let settled = false;
+        const fail = (err) => {
+            if (settled) return;
+            settled = true;
+            socket.destroy();
+            reject(err);
+        };
+        const succeed = () => {
+            if (settled) return;
+            settled = true;
+            socket.destroy();
+            resolve(parser.result());
+        };
+
+        socket.setTimeout(timeoutMs, () =>
+            fail(Object.assign(new Error(`Request timed out after ${timeoutMs}ms`), { name: "TimeoutError" })),
         );
-
-        req.setTimeout(timeoutMs, () => {
-            req.destroy(
-                Object.assign(new Error(`Request timed out after ${timeoutMs}ms`), {
-                    name: "TimeoutError",
-                }),
-            );
-        });
-        req.on("error", reject);
         signal?.addEventListener(
             "abort",
-            () => req.destroy(Object.assign(new Error("Request aborted"), { name: "AbortError" })),
+            () => fail(Object.assign(new Error("Request aborted"), { name: "AbortError" })),
             { once: true },
         );
 
-        if (body && method !== "GET" && method !== "HEAD") {
-            req.write(body);
-        }
-        req.end();
+        socket.once(isHttps ? "secureConnect" : "connect", () => {
+            socket.write(head);
+            if (body) socket.write(body);
+        });
+        socket.on("data", (chunk) => {
+            received += chunk.length;
+            if (received > maxResponseBytes) {
+                fail(
+                    Object.assign(
+                        new Error(`Response exceeds the ${(maxResponseBytes / 1024 / 1024).toFixed(1)} MB proxy limit`),
+                        { name: "ResponseTooLargeError" },
+                    ),
+                );
+                return;
+            }
+            try {
+                if (parser.push(chunk)) succeed();
+            } catch (e) {
+                fail(e);
+            }
+        });
+        socket.on("end", () => {
+            if (parser.finish()) succeed();
+            else fail(new Error("Connection closed before the response was complete"));
+        });
+        socket.on("close", () => {
+            if (!settled && parser.finish()) succeed();
+            else fail(new Error("Connection closed before the response was complete"));
+        });
+        socket.on("error", fail);
     });
 }
 
