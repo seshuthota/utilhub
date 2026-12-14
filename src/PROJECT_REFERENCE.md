@@ -59,6 +59,7 @@ UtilHub features **41 professional tools** categorized for easy discovery:
 | `beautify` | **Code Beautifier** | Beautify or minify HTML, CSS, JS. | **Wasm powered (dprint)**, Prettier fallback. |
 | `css-lint` | **CSS Linter** | Check CSS for errors and best practices.| Real-time linting, Accessibility checks. |
 | `html-lint` | **HTML Validator** | Validate HTML and accessibility. | W3C standard compliance checks. |
+| `jar-decompiler` | **JAR Decompiler** | Decompile .jar/.war/.ear/.class to Java source. | Vineflower (Wasm/JS) in a Web Worker, fully local; source + resources as a zip. |
 | `json-schema`| **JSON Schema** | Validate JSON against schemas. | Schema-based validation reports. |
 | `validate` | **Email/URL Validator**| Validate email addresses and URLs. | Bulk validation support. |
 | `yaml-validator`| **K8s/YAML Validator** | Validate syntax and K8s manifests. | Kubernetes schema awareness. |

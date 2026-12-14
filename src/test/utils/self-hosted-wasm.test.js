@@ -26,4 +26,11 @@ describe('self-hosted wasm', () => {
         const page = readFileSync(path.join(root, 'src/app/tools/sqlite/page.tsx'), 'utf8');
         expect(page).not.toMatch(/sql\.js\.org/);
     });
+
+    it('public/vineflower matches the installed @run-slicer/vf', () => {
+        for (const f of ['vf.js', 'vf.runtime.js', 'vf.wasm', 'vf.wasm-runtime.js']) {
+            expect(sha(path.join(root, 'public/vineflower', f)), f)
+                .toBe(sha(path.join(root, 'node_modules/@run-slicer/vf', f)));
+        }
+    });
 });

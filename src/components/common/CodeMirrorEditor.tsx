@@ -11,6 +11,7 @@ import { markdown } from '@codemirror/lang-markdown';
 import { yaml } from '@codemirror/lang-yaml';
 import { StreamLanguage } from '@codemirror/language';
 import { shell } from '@codemirror/legacy-modes/mode/shell';
+import { java } from '@codemirror/legacy-modes/mode/clike';
 import { oneDark } from '@codemirror/theme-one-dark';
 import { keymap, EditorView } from '@codemirror/view';
 import type { Extension } from '@codemirror/state';
@@ -85,6 +86,9 @@ export default function CodeMirrorEditor({
             case 'sh':
             case 'shell':
                 exts.push(StreamLanguage.define(shell));
+                break;
+            case 'java':
+                exts.push(StreamLanguage.define(java));
                 break;
             default:
                 // Plain text fallback (no specific language extension needed)

@@ -22,6 +22,7 @@ import {
   Container,
   Image,
   Settings,
+  Coffee,
 } from "lucide-react";
 
 export const tools = [
@@ -282,6 +283,16 @@ export const tools = [
     description: "Validate HTML and check accessibility.",
     icon: FileText,
     href: "/tools/html-lint",
+    isClientSideOnly: true,
+    hasAiFeatures: false,
+    category: "code",
+  },
+  {
+    id: "jar-decompiler",
+    title: "JAR Decompiler",
+    description: "Decompile .jar/.war/.class files to Java source in your browser and download it as a zip.",
+    icon: Coffee,
+    href: "/tools/jar-decompiler",
     isClientSideOnly: true,
     hasAiFeatures: false,
     category: "code",
